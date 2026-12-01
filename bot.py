@@ -1,265 +1,274 @@
-   import os
-import glob
+   """
+UniversalDL - Python FastAPI Backend API
+Permitted video analysis, SSRF-protected URL validation, direct HTTP media inspection,
+and modular authorized provider adapters. Does NOT bypass DRM, authentication, or copyright.
+"""
+
+import ipaddress
+import os
+import re
+import socket
 import uuid
-import shutil
-import logging
-import asyncio
-import threading
-from pathlib import Path
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from datetime import datetime, timezone
+from typing import List, Optional
+from urllib.parse import urlparse
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.constants import ParseMode, ChatAction
-from telegram.ext import (
-    Application,
-    CommandHandler,
-    CallbackQueryHandler,
-    MessageHandler,
-    filters,
-    ContextTypes,
+import httpx
+from dotenv import load_dotenv
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+load_dotenv()
+
+app = FastAPI(
+    title="UniversalDL API",
+    version="1.0.0",
+    description="Permitted video analysis and download management backend for UniversalDL.",
 )
-from telegram.request import HTTPXRequest
-import yt_dlp
-import static_ffmpeg
 
-# ---------------------------------------------------------------------------
-# ১. রুট ছাড়া সার্ভারে FFmpeg লোড করা (মার্জিং ফেইল হওয়া চিরতরে বন্ধ)
-# ---------------------------------------------------------------------------
-try:
-    static_ffmpeg.add_paths()
-except Exception as e:
-    pass
+raw_origins = os.getenv("ALLOWED_ORIGINS", "*")
+allowed_origins = [o.strip() for o in raw_origins.split(",") if o.strip()] or ["*"]
 
-# ---------------------------------------------------------------------------
-# ২. লগিং কনফিগারেশন
-# ---------------------------------------------------------------------------
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", 
-    level=logging.INFO
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
 )
-logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# ৩. কনস্ট্যান্ট ও এনভায়রনমেন্ট
-# ---------------------------------------------------------------------------
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_USERNAME = "NahidDevOfficial"  # আপনার আপডেট করা এডমিন ইউজারনেম
-MAX_FILE_SIZE_BYTES = 48 * 1024 * 1024  # টেলিগ্রাম ফ্রি বটের জন্য ৪৮ এমবি সেফ লিমিট
+ADMIN_API_TOKEN = os.getenv("ADMIN_API_TOKEN", "")
 
-# ---------------------------------------------------------------------------
-# ৪. রেন্ডার ফ্রি টিয়ার পোর্ট কিপ-অ্যালাইভ সার্ভার (সার্ভার কিল হওয়া আটকাবে)
-# ---------------------------------------------------------------------------
-class HealthCheckHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-type", "text/plain")
-        self.end_headers()
-        self.wfile.write(b"OK - 24/7 Bot Engine Active")
+DEMO_DOWNLOADS: List[dict] = []
+DEMO_TICKETS: List[dict] = []
+DEMO_CHECKOUTS: List[dict] = []
 
-    def log_message(self, format, *args):
-        return
+BLOCKED_HOST_PATTERNS = [
+    re.compile(r"^localhost$", re.IGNORECASE),
+    re.compile(r".*\.local$", re.IGNORECASE),
+    re.compile(r".*\.internal$", re.IGNORECASE),
+]
 
-def run_http_server():
-    port = int(os.environ.get("PORT", 8080))
-    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
-    server.serve_forever()
 
-# ---------------------------------------------------------------------------
-# ৫. স্টার্ট কমান্ড ও মেনু ডিজাইন
-# ---------------------------------------------------------------------------
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    welcome_text = (
-        f"👋 Hello **{user.first_name}**!\n\n"
-        "🚀 **Welcome to the Ultimate All-in-One Video Downloader Bot.**\n"
-        "You can download videos effortlessly from **YouTube, TikTok, Facebook, Instagram, Twitter/X**, and more!\n\n"
-        "👇 *Please choose an option below to get started:*"
-    )
-    
-    keyboard = [
-        [InlineKeyboardButton("📥 How to Download", callback_data="menu_download")],
-        [InlineKeyboardButton("🌐 Supported Platforms", callback_data="menu_platforms"),
-         InlineKeyboardButton("ℹ️ Help & Guide", callback_data="menu_help")],
-        [InlineKeyboardButton("👨‍💻 Contact Admin", url=f"https://t.me/{ADMIN_USERNAME}")]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    
-    if update.message:
-        await update.message.reply_text(welcome_text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
-    elif update.callback_query:
-        query = update.callback_query
-        await query.answer()
-        await query.edit_message_text(welcome_text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+class AnalyzeRequest(BaseModel):
+    url: str = Field(..., min_length=8, max_length=1024)
 
-# ---------------------------------------------------------------------------
-# ৬. বাটন হ্যান্ডলার
-# ---------------------------------------------------------------------------
-async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    data = query.data
-    
-    if data == "menu_download":
-        text = (
-            "📥 **How to Download:**\n\n"
-            "Simply send me a direct video link from any supported platform, and I will instantly process and send the video file to you!"
-        )
-        keyboard = [[InlineKeyboardButton("🔙 Back to Home", callback_data="menu_home")]]
-        await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.MARKDOWN)
-        
-    elif data == "menu_platforms":
-        text = (
-            "🌐 **Fully Supported Platforms:**\n\n"
-            "• **YouTube** (Shorts & Standard Videos)\n"
-            "• **TikTok** (Without Watermark)\n"
-            "• **Facebook** (Reels & Public Videos)\n"
-            "• **Instagram** (Reels, Posts & IGTV)\n"
-            "• **Twitter / X** (Clips & Videos)\n\n"
-            "Just paste any link from these platforms in the chat!"
-        )
-        keyboard = [[InlineKeyboardButton("🔙 Back to Home", callback_data="menu_home")]]
-        await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.MARKDOWN)
-        
-    elif data == "menu_help":
-        text = (
-            "ℹ️ **Help & Information:**\n\n"
-            "1. Send a valid video URL.\n"
-            "2. Wait a few seconds while the engine extracts the media.\n"
-            "3. Receive your video file directly in chat.\n\n"
-            "If you encounter any issues or need custom support, click below to contact the admin."
-        )
-        keyboard = [
-            [InlineKeyboardButton("👨‍💻 Contact Admin", url=f"https://t.me/{ADMIN_USERNAME}")],
-            [InlineKeyboardButton("🔙 Back to Home", callback_data="menu_home")]
-        ]
-        await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.MARKDOWN)
-        
-    elif data == "menu_home":
-        await start(update, context)
 
-# ---------------------------------------------------------------------------
-# ৭. কোর yt-dlp ডাউনলোড ইঞ্জিন (Worker Thread)
-# ---------------------------------------------------------------------------
-def run_ytdlp(url: str, output_path: str):
-    ydl_opts = {
-        'format': 'bestvideo[filesize<42M][ext=mp4]+bestaudio[ext=m4a]/best[filesize<48M][ext=mp4]/best[filesize<48M]/best',
-        'outtmpl': output_path,
-        'merge_output_format': 'mp4',
-        'quiet': True,
-        'no_warnings': True,
-        'noplaylist': True,
-        'socket_timeout': 30,
-        'http_headers': {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-            'Accept-Language': 'en-US,en;q=0.9',
-        },
-        'extractor_args': {
-            'youtube': {
-                'player_client': ['android', 'ios', 'web']
-            }
-        }
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        return ydl.sanitize_info(info)
+class DownloadCreateRequest(BaseModel):
+    url: str = Field(..., min_length=8, max_length=1024)
+    title: str = Field(..., min_length=1, max_length=180)
+    platform: str = Field(..., min_length=1, max_length=60)
+    format: str = Field(default="MP4", max_length=24)
+    quality: str = Field(default="720p", max_length=24)
+    file_size_label: str = Field(default="--", max_length=40)
+    demo_mode: bool = True
 
-# ---------------------------------------------------------------------------
-# ৮. নন-ব্লকিং মেসেজ হ্যান্ডলার
-# ---------------------------------------------------------------------------
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    message = update.message
-    if not message or not message.text:
-        return
 
-    url = message.text.strip()
-    if not url.startswith("http://") and not url.startswith("https://"):
-        await message.reply_text("⚠️ Please send a valid video URL starting with `http://` or `https://`", parse_mode=ParseMode.MARKDOWN)
-        return
+class CheckoutCreateRequest(BaseModel):
+    user_email: str = Field(..., min_length=3, max_length=160)
+    requested_plan: str = Field(..., pattern="^(PREMIUM_MONTHLY|PREMIUM_YEARLY)$")
+    amount_label: str = Field(..., min_length=2, max_length=40)
 
-    status_message = await message.reply_text("⏳ *Processing your link... Fetching video from platform.*", parse_mode=ParseMode.MARKDOWN)
 
-    job_id = uuid.uuid4().hex
-    temp_dir = Path(f"/tmp/ytdl_{job_id}")
-    output_template = str(temp_dir / "%(id)s.%(ext)s")
+class SupportTicketRequest(BaseModel):
+    user_email: str = Field(..., min_length=3, max_length=160)
+    category: str = Field(..., min_length=2, max_length=60)
+    subject: str = Field(..., min_length=2, max_length=120)
+    message: str = Field(..., min_length=5, max_length=2000)
 
+
+def is_private_or_loopback_ip(host: str) -> bool:
     try:
-        temp_dir.mkdir(parents=True, exist_ok=True)
-        await message.chat.send_action(action=ChatAction.UPLOAD_VIDEO)
+        ip = ipaddress.ip_address(host)
+        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
+    except ValueError:
+        try:
+            resolved = socket.gethostbyname(host)
+            ip = ipaddress.ip_address(resolved)
+            return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+        except Exception:
+            return False
 
-        loop = asyncio.get_running_loop()
-        info = await loop.run_in_executor(None, run_ytdlp, url, output_template)
 
-        downloaded_files = glob.glob(f"{temp_dir}/*")
-        if not downloaded_files:
-            raise FileNotFoundError("Video download failed on the server.")
+def validate_and_detect_platform(raw_url: str) -> tuple[str, str]:
+    url = raw_url.strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise HTTPException(status_code=400, detail="Only http and https URLs are permitted.")
+    host = (parsed.hostname or "").lower()
+    if not host or "." not in host:
+        raise HTTPException(status_code=400, detail="Invalid hostname in URL.")
+    if any(p.match(host) for p in BLOCKED_HOST_PATTERNS) or is_private_or_loopback_ip(host):
+        raise HTTPException(status_code=403, detail="SSRF protection blocked private or local network URL.")
 
-        video_path = downloaded_files[0]
-        file_size = os.path.getsize(video_path)
+    path_lower = (parsed.path or "").lower()
+    if host in ("youtube.com", "youtu.be") or host.endswith(".youtube.com"):
+        return url, "YouTube"
+    if host == "tiktok.com" or host.endswith(".tiktok.com"):
+        return url, "TikTok"
+    if host == "instagram.com" or host.endswith(".instagram.com"):
+        return url, "Instagram"
+    if host in ("facebook.com", "fb.watch") or host.endswith(".facebook.com"):
+        return url, "Facebook"
+    if path_lower.endswith((".mp4", ".webm", ".m4a")):
+        return url, "Direct MP4"
+    return url, "Authorized Source"
 
-        if file_size > MAX_FILE_SIZE_BYTES:
-            await status_message.edit_text("❌ *Error:* The video file size exceeds Telegram's 50MB free bot limit.", parse_mode=ParseMode.MARKDOWN)
-            return
 
-        title = info.get("title", "Video") if info else "Video"
-        clean_title = "".join(ch for ch in title if ch.isalnum() or ch in " -_()[]")[:50]
+@app.get("/api/health")
+async def health_check():
+    return {
+        "status": "ok",
+        "service": "UniversalDL FastAPI",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
 
-        await status_message.edit_text("📤 *Uploading video to Telegram...*", parse_mode=ParseMode.MARKDOWN)
 
-        with open(video_path, "rb") as video_file:
-            await message.reply_video(
-                video=video_file,
-                caption=f"🎬 *{clean_title}*\n\n✅ *Downloaded successfully via All-in-One Bot!*",
-                parse_mode=ParseMode.MARKDOWN,
-                supports_streaming=True,
-                read_timeout=300,
-                write_timeout=300
-            )
-            
-        await status_message.delete()
+@app.post("/api/analyze")
+async def analyze_video(payload: AnalyzeRequest):
+    url, platform = validate_and_detect_platform(payload.url)
 
-    except yt_dlp.utils.DownloadError as dl_err:
-        err_text = str(dl_err).lower()
-        logger.error(f"yt-dlp Download Error: {dl_err}")
-        if "confirm you're not a bot" in err_text or "sign in" in err_text:
-            await status_message.edit_text("❌ Cloud IP restricted by platform. Try a different platform or video.")
-        elif "private" in err_text:
-            await status_message.edit_text("❌ This video is private or unavailable.")
-        else:
-            await status_message.edit_text("❌ Failed to process this video link. Please verify the URL.")
-            
-    except Exception as e:
-        logger.error(f"Error handling video: {e}", exc_info=True)
-        await status_message.edit_text("❌ An unexpected error occurred while downloading.")
-        
-    finally:
-        if temp_dir.exists():
-            shutil.rmtree(temp_dir, ignore_errors=True)
+    if platform == "Direct MP4":
+        try:
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
+                head_res = await client.head(url)
+                if head_res.status_code >= 400:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Source returned HTTP {head_res.status_code}",
+                    )
+                content_type = head_res.headers.get("content-type", "video/mp4")
+                content_length = head_res.headers.get("content-length")
+                size_mb = (
+                    f"{int(content_length) / (1024 * 1024):.1f} MB"
+                    if content_length and content_length.isdigit()
+                    else "Direct Stream"
+                )
+                file_name = url.split("/")[-1].split("?")[0] or "direct_video.mp4"
+                is_audio = "audio" in content_type.lower() or url.lower().endswith(".m4a")
+                return {
+                    "sourceUrl": url,
+                    "platform": platform,
+                    "title": file_name,
+                    "durationLabel": content_type,
+                    "isDemoPreview": False,
+                    "authorizationNote": f"Verified via live HTTP HEAD ({content_type}).",
+                    "options": [
+                        {
+                            "quality": "Audio" if is_audio else "Source",
+                            "format": "AUDIO_M4A" if is_audio else "MP4",
+                            "sizeLabel": size_mb,
+                            "downloadUrl": url,
+                        }
+                    ],
+                }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Unable to inspect direct source: {exc}")
 
-# ---------------------------------------------------------------------------
-# ৯. মেইন ফাংশন
-# ---------------------------------------------------------------------------
-def main():
-    if not BOT_TOKEN:
-        logger.critical("BOT_TOKEN environment variable not set!")
-        return
+    return {
+        "sourceUrl": url,
+        "platform": platform,
+        "title": f"Authorized {platform} Media Preview (DEMO)",
+        "durationLabel": "03:42 (DEMO)",
+        "isDemoPreview": True,
+        "authorizationNote": (
+            "DEMO adapter response. Connect an authorized platform API integration to inspect live streams. "
+            "DRM-protected or private content is never bypassed."
+        ),
+        "options": [
+            {"quality": "1080p", "format": "MP4", "sizeLabel": "~48.4 MB (DEMO)", "downloadUrl": url},
+            {"quality": "720p", "format": "MP4", "sizeLabel": "~26.1 MB (DEMO)", "downloadUrl": url},
+            {"quality": "480p", "format": "MP4", "sizeLabel": "~14.8 MB (DEMO)", "downloadUrl": url},
+            {"quality": "360p", "format": "MP4", "sizeLabel": "~8.6 MB (DEMO)", "downloadUrl": url},
+            {"quality": "128kbps", "format": "AUDIO_M4A", "sizeLabel": "~3.4 MB (DEMO)", "downloadUrl": url},
+        ],
+    }
 
-    threading.Thread(target=run_http_server, daemon=True).start()
 
-    custom_request = HTTPXRequest(
-        connect_timeout=60.0,
-        read_timeout=300.0,
-        write_timeout=300.0,
-        pool_timeout=60.0
-    )
+@app.get("/api/downloads")
+async def list_downloads():
+    return {"items": DEMO_DOWNLOADS, "mode": "DEMO_IN_MEMORY"}
 
-    application = Application.builder().token(BOT_TOKEN).request(custom_request).build()
 
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CallbackQueryHandler(button_handler))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+@app.post("/api/downloads")
+async def create_download(payload: DownloadCreateRequest):
+    url, _ = validate_and_detect_platform(payload.url)
+    record = {
+        "id": str(uuid.uuid4())[:12],
+        "sourceUrl": url,
+        "title": payload.title,
+        "platform": payload.platform,
+        "format": payload.format,
+        "quality": payload.quality,
+        "fileSizeLabel": payload.file_size_label,
+        "status": "COMPLETED" if payload.demo_mode else "ACTIVE",
+        "progressPercent": 100 if payload.demo_mode else 0,
+        "demoMode": payload.demo_mode,
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+    }
+    DEMO_DOWNLOADS.insert(0, record)
+    return record
 
-    logger.info("Bot engine is fully initialized and listening...")
-    application.run_polling(drop_pending_updates=True)
 
-if __name__ == "__main__":
-    main()
+@app.delete("/api/downloads/{download_id}")
+async def delete_download(download_id: str):
+    global DEMO_DOWNLOADS
+    DEMO_DOWNLOADS = [d for d in DEMO_DOWNLOADS if d["id"] != download_id]
+    return {"deleted": download_id}
+
+
+@app.post("/api/checkout/request")
+async def create_checkout_request(payload: CheckoutCreateRequest):
+    req = {
+        "id": str(uuid.uuid4())[:12],
+        "userEmail": payload.user_email,
+        "requestedPlan": payload.requested_plan,
+        "amountLabel": payload.amount_label,
+        "status": "PENDING_VERIFICATION",
+        "note": "Server-side payment verification required before activating Premium.",
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+    }
+    DEMO_CHECKOUTS.insert(0, req)
+    return req
+
+
+@app.post("/api/support/ticket")
+async def create_support_ticket(payload: SupportTicketRequest):
+    ticket = {
+        "id": str(uuid.uuid4())[:12],
+        "userEmail": payload.user_email,
+        "category": payload.category,
+        "subject": payload.subject,
+        "message": payload.message,
+        "status": "OPEN",
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+    }
+    DEMO_TICKETS.insert(0, ticket)
+    return ticket
+
+
+@app.get("/api/admin/metrics")
+async def admin_metrics(x_admin_token: Optional[str] = Header(default=None)):
+    if ADMIN_API_TOKEN and x_admin_token != ADMIN_API_TOKEN:
+        raise HTTPException(status_code=403, detail="Admin token authorization required.")
+    return {
+        "mode": "DEMO_DATA",
+        "totalUsers": 1284,
+        "activeUsers24h": 418,
+        "downloadRequests": 9420 + len(DEMO_DOWNLOADS),
+        "successfulDownloads": 9112,
+        "failedDownloads": 308,
+        "premiumSubscribers": 196,
+        "revenueOverview": "RM 2,410.00 (DEMO)",
+        "adPerformanceCtr": "2.84%",
+        "apiHealth": "99.94%",
+        "serverCpuPercent": 34,
+        "ramUsage": "4.9 GB / 8 GB",
+        "storageUsage": "76.8 GB / 160 GB",
+        "supportEmail": "nahidkhanmd972@gmail.co",
+        "telegramBotUrl": "https://t.me/NahidHisabPro_Bot",
+        "telegramGroupUrl": "https://t.me/+6VPP0vVabH4xNjNl",
+    }
