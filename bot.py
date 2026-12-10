@@ -1,4 +1,4 @@
-   """
+"""
 UniversalDL - Python FastAPI Backend API
 Permitted video analysis, SSRF-protected URL validation, direct HTTP media inspection,
 and modular authorized provider adapters. Does NOT bypass DRM, authentication, or copyright.
